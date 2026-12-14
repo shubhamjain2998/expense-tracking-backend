@@ -80,3 +80,40 @@ def test_budget_rows_come_back_in_creation_order_after_an_edit(client_and_db):
     rows = client.get("/budget/2026").json()
     assert [r["id"] for r in rows] == [str(p.id) for p in plans]
     assert float(rows[0]["allocated_amount"]) == 2400
+
+
+def test_month_schedule_overrides_flat_plan_in_period_order(client_and_db):
+    client, db = client_and_db
+    category = Category(id=uuid.uuid4(), user_id=USER_ID, name="fuel")
+    db.add(category)
+    db.commit()
+    amounts = [200, 50.01] + [0] * 10
+    entry = {
+        "category_id": str(category.id),
+        "allocated_amount": 0,
+        "monthly_amounts": amounts,
+    }
+    r = client.post("/budget", json={"year": 2026, "entries": [entry]})
+    assert r.status_code == 201
+    budget = r.json()[0]
+    assert float(budget["allocated_amount"]) == 250.01
+    url = "/budget/" + budget["id"]
+
+    def may():
+        return float(
+            client.get("/dashboard/summary?year=2026&month=2&period_mode=fy").json()[0][
+                "allocated_monthly"
+            ]
+        )
+
+    assert may() == 50.01
+    assert client.put(url, json={"monthly_amounts": [1] * 11}).status_code == 422
+    assert client.put(url, json={"monthly_amounts": [-1] * 12}).status_code == 422
+    assert client.put(url, json={"monthly_amounts": [12.345] * 12}).status_code == 422
+    assert client.put(url, json={"monthly_amounts": [30] * 12}).status_code == 200
+    assert may() == 30
+    assert (
+        client.put(url, json={"allocated_amount": 1200}).json()["monthly_amounts"]
+        is None
+    )
+    assert may() == 100

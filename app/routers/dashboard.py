@@ -45,7 +45,7 @@ router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 @router.get("/summary", response_model=List[SummaryRow])
 def summary(
     year: int,
-    month: int,
+    month: int = Query(..., ge=1, le=12),
     tag_id: Optional[uuid.UUID] = None,
     period_mode: PeriodMode = Query("calendar"),
     db: Session = Depends(get_db),
@@ -54,12 +54,17 @@ def summary(
     cal_year, cal_month = resolve_period_month(year, month, period_mode)
 
     budget_rows = db.execute(
-        select(Category.name, BudgetPlan.allocated_amount)
+        select(Category.name, BudgetPlan.allocated_amount, BudgetPlan.monthly_amounts)
         .join(Category, Category.id == BudgetPlan.category_id)
         .where(BudgetPlan.year == year, BudgetPlan.user_id == user_id)
     ).all()
     budget_map = {
-        row.name: Decimal(str(row.allocated_amount)) / 12 for row in budget_rows
+        row.name: (
+            Decimal(str(row.monthly_amounts[month - 1]))
+            if row.monthly_amounts
+            else Decimal(str(row.allocated_amount)) / 12
+        )
+        for row in budget_rows
     }
 
     actual_query = (
@@ -143,6 +148,7 @@ def monthly_trend(
                 )
             ).label("income_amount"),
             func.count(ProcessedTransaction.id).label("txn_count"),
+            func.max(ProcessedTransaction.txn_date).label("latest_txn_date"),
         )
         .where(
             ProcessedTransaction.txn_date >= start,
@@ -173,6 +179,7 @@ def monthly_trend(
             actual_amount=Decimal(str(row.actual_amount or 0)),
             income_amount=Decimal(str(row.income_amount or 0)),
             txn_count=row.txn_count,
+            latest_txn_date=row.latest_txn_date,
         )
         for row in rows
     ]
@@ -250,7 +257,7 @@ def multi_month_summary(
         expense_total = Decimal("0")
         for row in sorted(actual_rows, key=lambda r: r.name):
             actual = Decimal(str(row.actual))
-            if actual > 0:
+            if actual != 0:
                 category_breakdown.append(
                     MultiMonthCategoryRow(category=row.name, actual=actual)
                 )
@@ -349,12 +356,8 @@ def ytd(
     ).all()
     actual_map = {row.name: Decimal(str(row.actual)) for row in actual_rows}
 
-    # Income categories: surfaced as separate rows with a NEGATIVE actual_ytd
-    # (income rows carry negative effective_amount in the DB). Frontend filters
-    # `actual_ytd < 0` to extract the per-category income breakdown; `> 0` keeps
-    # expense rows. A category with both expense and income txns is reported
-    # under expenses only — the per-month income KPI total still reflects all
-    # income via /multi-month-summary.
+    # Retain the legacy signed actual_ytd for old clients. The two new fields
+    # preserve both flows when a category has purchases, refunds and income.
     income_rows = db.execute(
         select(
             Category.name,
@@ -369,11 +372,7 @@ def ytd(
         )
         .group_by(Category.name)
     ).all()
-    income_map = {
-        row.name: Decimal(str(row.actual))
-        for row in income_rows
-        if row.name not in actual_map
-    }
+    income_map = {row.name: Decimal(str(row.actual)) for row in income_rows}
 
     all_categories = set(budget_map) | set(actual_map) | set(income_map)
     result = []
@@ -392,8 +391,82 @@ def ytd(
                 category=cat,
                 allocated_ytd=allocated,
                 actual_ytd=actual,
+                expense_ytd=actual_map.get(cat, Decimal(0)),
+                income_ytd=-income_map.get(cat, Decimal(0)),
                 variance=variance,
                 pct_used=pct_used,
             )
         )
     return result
+
+
+@router.get("/category-window")
+def category_window(
+    category: str,
+    year: int = Query(..., ge=1902, le=9998),
+    month: int = Query(..., ge=1, le=12),
+    db: Session = Depends(get_db),
+    user_id: uuid.UUID = Depends(get_current_user),
+):
+    """Return monthly totals and just one month of detail for a category."""
+    from datetime import date
+    from sqlalchemy.orm import selectinload
+    from app.schemas import ProcessedTransactionOut
+
+    cat = db.scalar(
+        select(Category).where(Category.user_id == user_id, Category.name == category)
+    )
+    if cat is None:
+        return None
+
+    def month_start(offset: int):
+        y, m = divmod(year * 12 + month - 1 + offset, 12)
+        return date(y, m + 1, 1)
+
+    txn = ProcessedTransaction
+    start, end = month_start(-14), month_start(1)
+    spending = case(
+        (txn.txn_type.in_(["expense", "refund"]), txn.effective_amount), else_=0
+    )
+    income = case((txn.txn_type == "income", -txn.effective_amount), else_=0)
+    months = (
+        db.execute(
+            select(
+                txn.year,
+                txn.month,
+                func.sum(spending).label("total_spend"),
+                func.sum(income).label("total_income"),
+                func.sum(case((txn.category_id == cat.id, spending), else_=0)).label(
+                    "spend"
+                ),
+                func.sum(case((txn.category_id == cat.id, income), else_=0)).label(
+                    "income"
+                ),
+            )
+            .where(txn.user_id == user_id, txn.txn_date >= start, txn.txn_date < end)
+            .group_by(txn.year, txn.month)
+            .order_by(txn.year, txn.month)
+        )
+        .mappings()
+        .all()
+    )
+    rows = db.scalars(
+        select(txn)
+        .where(
+            txn.user_id == user_id,
+            txn.category_id == cat.id,
+            txn.txn_date >= month_start(0),
+            txn.txn_date < end,
+        )
+        .options(
+            selectinload(txn.tags),
+            selectinload(txn.shares).selectinload(TransactionPersonShare.person),
+        )
+        .order_by(txn.txn_date.desc(), txn.id)
+    ).all()
+    return dict(
+        category_id=cat.id,
+        is_income=cat.is_income,
+        months=[dict(m) for m in months],
+        transactions=[ProcessedTransactionOut.from_orm(t) for t in rows],
+    )

@@ -13,11 +13,23 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from rapidfuzz import fuzz
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
 
+from app.services.splits import allocate
+from app.services.ledger import (
+    existing_mapping,
+    get_raw,
+    require_category_kind,
+    restore_row,
+    return_to_statement,
+    review_of,
+    set_amount_and_shares,
+    sign_for,
+    stage_review,
+)
 from app.services.mapping_rules import (
-    mapping_share_inputs,
     resolve_tags,
     set_mapping_context,
 )
@@ -27,14 +39,12 @@ from app.services.period import (
     period_year_range,
     resolve_period_month,
 )
-from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
 from app.database import get_db
 from app.models import (
     Category,
     CategoryMapping,
-    Person,
     ProcessedTransaction,
     RawTransaction,
     Tag,
@@ -46,6 +56,7 @@ from app.schemas import (
     AutoCategoriseResponse,
     BulkTagRequest,
     CreateRawTransactionRequest,
+    CreateProcessedTransactionRequest,
     MergeMember,
     MergeTransactionsRequest,
     MergeTransactionsResponse,
@@ -110,44 +121,6 @@ def classify_txn_type(description: str, amount: Decimal) -> str:
     return "refund"
 
 
-def _compute_effective_amount(total: Decimal, shares: List[PersonShareIn]) -> Decimal:
-    """User's net cost = total minus what other people owe."""
-    others_total = Decimal("0")
-    for s in shares:
-        if s.share_type == "percentage":
-            others_total += total * s.share_value / Decimal("100")
-        else:
-            others_total += s.share_value
-    return total - others_total
-
-
-# Storage sign convention: expense > 0, income/refund/transfer < 0. The PDF
-# parser already follows it (positive = debit, negative = credit); manual
-# entries arrive unsigned, so we normalize here. Aggregation in dashboard.py
-# (e.g. `-effective_amount` for income in /monthly-trend, `actual_ytd < 0`
-# filter in /ytd) depends on this invariant — keep them in sync.
-_NEGATIVE_TXN_TYPES = frozenset({"income", "refund", "transfer"})
-
-
-def _sign_for(txn_type: str) -> int:
-    return -1 if txn_type in _NEGATIVE_TXN_TYPES else 1
-
-
-def _apply_sign_convention(processed: ProcessedTransaction) -> None:
-    """Re-sign amount, effective_amount, and share_amounts based on txn_type.
-
-    Call after constructing a new ProcessedTransaction, or after txn_type /
-    amount / shares change in a patch. Idempotent.
-    """
-    sign = _sign_for(processed.txn_type)
-    processed.amount = float(sign * abs(Decimal(str(processed.amount))))
-    processed.effective_amount = float(
-        sign * abs(Decimal(str(processed.effective_amount)))
-    )
-    for share in processed.shares:
-        share.share_amount = float(sign * abs(Decimal(str(share.share_amount))))
-
-
 def _upsert_category_mapping(
     db: Session,
     user_id: uuid.UUID,
@@ -155,6 +128,7 @@ def _upsert_category_mapping(
     category_id: uuid.UUID,
     tag_ids: Optional[List[uuid.UUID]] = None,
     shares: Optional[List[PersonShareIn]] = None,
+    txn_type: Optional[str] = None,
 ) -> uuid.UUID:
     """Point ``pattern`` at ``category_id``, creating the rule if needed.
 
@@ -175,6 +149,7 @@ def _upsert_category_mapping(
         new_mapping = CategoryMapping(
             user_id=user_id,
             description_pattern=pattern,
+            txn_type=txn_type,
             category_id=category_id,
             match_count=0,
             last_used=datetime.now(timezone.utc),
@@ -199,41 +174,29 @@ def _upsert_category_mapping(
                 raise
 
     existing.category_id = category_id
+    existing.txn_type = txn_type
     existing.last_used = datetime.now(timezone.utc)
     set_mapping_context(db, existing, user_id, tag_ids=tag_ids, shares=shares)
     return existing.id
 
 
-def _build_share_records(
-    processed_txn_id: uuid.UUID,
-    total: Decimal,
-    shares: List[PersonShareIn],
-    user_id: uuid.UUID,
-    db: Session,
-) -> List[TransactionPersonShare]:
-    records = []
-    for s in shares:
-        person = db.execute(
-            select(Person).where(Person.id == s.person_id, Person.user_id == user_id)
-        ).scalar_one_or_none()
-        if person is None:
-            raise HTTPException(
-                status_code=404, detail=f"Person {s.person_id} not found"
-            )
-        if s.share_type == "percentage":
-            share_amount = total * s.share_value / Decimal("100")
-        else:
-            share_amount = s.share_value
-        records.append(
-            TransactionPersonShare(
-                processed_txn_id=processed_txn_id,
+def _save_rule(db, txn):
+    txn.mapping_id = _upsert_category_mapping(
+        db,
+        txn.user_id,
+        txn.description.strip(),
+        txn.category_id,
+        tag_ids=[t.id for t in txn.tags],
+        shares=[
+            PersonShareIn(
                 person_id=s.person_id,
                 share_type=s.share_type,
-                share_value=float(s.share_value),
-                share_amount=float(share_amount),
+                share_value=s.share_value,
             )
-        )
-    return records
+            for s in txn.shares
+        ],
+        txn_type=txn.txn_type,
+    )
 
 
 def _resolve_tags(
@@ -255,7 +218,17 @@ def get_processed_transactions(
     db: Session = Depends(get_db),
     user_id: uuid.UUID = Depends(get_current_user),
 ):
-    query = select(ProcessedTransaction).where(ProcessedTransaction.user_id == user_id)
+    query = (
+        select(ProcessedTransaction)
+        .where(ProcessedTransaction.user_id == user_id)
+        .options(
+            selectinload(ProcessedTransaction.category),
+            selectinload(ProcessedTransaction.tags),
+            selectinload(ProcessedTransaction.shares).selectinload(
+                TransactionPersonShare.person
+            ),
+        )
+    )
 
     if year is not None and month is not None:
         cal_year, cal_month = resolve_period_month(year, month, period_mode)
@@ -283,7 +256,7 @@ def get_processed_transactions(
                 )
             )
         )
-    query = query.order_by(ProcessedTransaction.txn_date)
+    query = query.order_by(ProcessedTransaction.txn_date, ProcessedTransaction.id)
     txns = db.execute(query).scalars().all()
     return [ProcessedTransactionOut.from_orm(t) for t in txns]
 
@@ -356,13 +329,9 @@ def delete_raw_transaction(
     db: Session = Depends(get_db),
     user_id: uuid.UUID = Depends(get_current_user),
 ):
-    txn = db.execute(
-        select(RawTransaction).where(
-            RawTransaction.id == id, RawTransaction.user_id == user_id
-        )
-    ).scalar_one_or_none()
-    if txn is None:
-        raise HTTPException(status_code=404, detail="Raw transaction not found")
+    txn = get_raw(db, user_id, id)
+    if txn.status != "pending":
+        raise HTTPException(409, "Only pending transactions can be deleted here")
     txn.status = "deleted"
     txn.deleted_at = datetime.now(timezone.utc)
     _purge_expired_soft_deletes(db, user_id)
@@ -388,15 +357,16 @@ def restore_raw_transaction(
     db: Session = Depends(get_db),
     user_id: uuid.UUID = Depends(get_current_user),
 ):
-    txn = db.execute(
-        select(RawTransaction).where(
-            RawTransaction.id == id, RawTransaction.user_id == user_id
+    txn = get_raw(db, user_id, id)
+    state = txn.recovery_state or {}
+    if state.get("is_orphan_merge"):
+        raise HTTPException(
+            409, "The merged transaction is missing. Cannot undo this merge."
         )
-    ).scalar_one_or_none()
-    if txn is None:
-        raise HTTPException(status_code=404, detail="Raw transaction not found")
-    txn.status = "pending"
-    txn.deleted_at = None
+    if state.get("merge"):
+        _undo_merge(db, user_id, txn, state["merge"])
+    else:
+        restore_row(db, txn)
     db.commit()
     db.refresh(txn)
     return txn
@@ -424,10 +394,18 @@ def auto_categorise(
         if not body.raw_txn_ids:
             return AutoCategoriseResponse(auto_categorised=0, pending_manual=0)
         pending_q = pending_q.where(RawTransaction.id.in_(body.raw_txn_ids))
-    pending = db.execute(pending_q).scalars().all()
+    pending = db.execute(pending_q.with_for_update()).scalars().all()
 
     mappings = (
-        db.execute(select(CategoryMapping).where(CategoryMapping.user_id == user_id))
+        db.execute(
+            select(CategoryMapping)
+            .where(CategoryMapping.user_id == user_id)
+            .options(
+                selectinload(CategoryMapping.category),
+                selectinload(CategoryMapping.shares),
+                selectinload(CategoryMapping.tags),
+            )
+        )
         .scalars()
         .all()
     )
@@ -446,51 +424,58 @@ def auto_categorise(
         normalised_desc = normalize_description(txn.description)
         best_score = 0
         best_mapping = None
+        ambiguous = False
         for mapping, normalised_pattern in normalised_patterns:
             score = fuzz.token_sort_ratio(normalised_desc, normalised_pattern)
             if score > best_score:
                 best_score = score
                 best_mapping = mapping
+                ambiguous = False
+            elif score == best_score:
+                ambiguous = True
 
-        if best_score >= 80 and best_mapping is not None:
-            total = Decimal(str(txn.amount))
-            # A mapping is a whole rule, not just a category: whatever split it
-            # carries decides this row's effective_amount, exactly as the
-            # user-entered split does in POST /process.
-            rule_shares = mapping_share_inputs(best_mapping)
+        if best_score >= 80 and best_mapping is not None and not ambiguous:
+            # A deliberate return to review must survive automatic sweeps.
+            if review_of(txn):
+                continue
+            rule_type = best_mapping.txn_type
+            if txn.txn_type and rule_type and txn.txn_type != rule_type:
+                continue
+            if not txn.txn_type:
+                # A bare credit might be income, a refund or a transfer.
+                # Only a typed rule with matching direction can resolve it.
+                if txn.amount < 0 and not rule_type:
+                    continue
+                if rule_type and (txn.amount < 0) != (sign_for(rule_type) < 0):
+                    continue
+            txn_type = txn.txn_type or rule_type or "expense"
+            if best_mapping.category.is_income != (txn_type == "income"):
+                continue
+            txn_date = (
+                txn.txn_date.date()
+                if isinstance(txn.txn_date, datetime)
+                else txn.txn_date
+            )
             processed = ProcessedTransaction(
                 user_id=user_id,
                 raw_txn_id=txn.id,
                 mapping_id=best_mapping.id,
                 category_id=best_mapping.category_id,
-                txn_date=(
-                    txn.txn_date.date()
-                    if hasattr(txn.txn_date, "date")
-                    else txn.txn_date
-                ),
+                txn_date=txn_date,
                 description=txn.description,
-                amount=txn.amount,
-                effective_amount=float(_compute_effective_amount(total, rule_shares)),
-                month=txn.txn_date.month,
-                year=txn.txn_date.year,
-                txn_type=(
-                    txn.txn_type
-                    or classify_txn_type(txn.description, Decimal(str(txn.amount)))
-                ),
+                month=txn_date.month,
+                year=txn_date.year,
+                txn_type=txn_type,
             )
-            db.add(processed)
-            db.flush()  # processed.id, needed by the share rows below
-
+            try:
+                set_amount_and_shares(db, processed, txn.amount, best_mapping.shares)
+            except HTTPException as exc:
+                if exc.status_code != 422:
+                    raise
+                # A fixed rule may fit some purchases but exceed this one.
+                continue
             processed.tags = list(best_mapping.tags)
-            for record in _build_share_records(
-                processed.id, total, rule_shares, user_id, db
-            ):
-                db.add(record)
-            db.flush()
-
-            # Sign last: it re-signs amount, effective_amount and every share
-            # row, so the shares have to exist by now.
-            _apply_sign_convention(processed)
+            db.add(processed)
             txn.status = "processed"
             best_mapping.match_count += 1
             best_mapping.last_used = datetime.now(timezone.utc)
@@ -498,15 +483,13 @@ def auto_categorise(
 
     db.commit()
 
-    pending_manual = len(
-        db.execute(
-            select(RawTransaction).where(
-                RawTransaction.status == "pending",
-                RawTransaction.user_id == user_id,
-            )
+    pending_manual = db.scalar(
+        select(func.count())
+        .select_from(RawTransaction)
+        .where(
+            RawTransaction.status == "pending",
+            RawTransaction.user_id == user_id,
         )
-        .scalars()
-        .all()
     )
 
     return AutoCategoriseResponse(
@@ -542,79 +525,83 @@ def process_transaction(
     db: Session = Depends(get_db),
     user_id: uuid.UUID = Depends(get_current_user),
 ):
-    txn = db.execute(
-        select(RawTransaction).where(
-            RawTransaction.id == body.raw_txn_id,
-            RawTransaction.user_id == user_id,
-        )
-    ).scalar_one_or_none()
-    if txn is None:
-        raise HTTPException(status_code=404, detail="Raw transaction not found")
-    if txn.status == "processed":
-        raise HTTPException(status_code=409, detail="Transaction already processed")
+    raw = get_raw(db, user_id, body.raw_txn_id)
+    if raw.status != "pending":
+        raise HTTPException(409, "Only pending transactions can be processed")
+    return _process(db, raw, body)
 
-    cat = db.execute(
-        select(Category).where(
-            Category.id == body.category_id, Category.user_id == user_id
-        )
-    ).scalar_one_or_none()
-    if cat is None:
-        raise HTTPException(
-            status_code=404, detail=f"Category {body.category_id} not found"
-        )
 
-    total = Decimal(str(txn.amount))
-    effective_amount = _compute_effective_amount(total, body.shares)
-    txn_date = txn.txn_date.date() if hasattr(txn.txn_date, "date") else txn.txn_date
-
-    mapping_id = None
-    if body.save_mapping:
-        # The rule learns everything the user just chose, not only the
-        # category — that is what makes the next matching row arrive already
-        # tagged and already split.
-        mapping_id = _upsert_category_mapping(
-            db,
-            user_id,
-            txn.description.strip(),
-            body.category_id,
-            tag_ids=body.tag_ids,
-            shares=body.shares,
-        )
-
-    processed = ProcessedTransaction(
+@router.post(
+    "/create-processed", response_model=ProcessedTransactionOut, status_code=201
+)
+def create_processed_transaction(
+    body: CreateProcessedTransactionRequest,
+    db: Session = Depends(get_db),
+    user_id: uuid.UUID = Depends(get_current_user),
+):
+    """Create and categorise the row in one commit, including any rule."""
+    raw = RawTransaction(
+        id=uuid.uuid4(),
         user_id=user_id,
-        raw_txn_id=txn.id,
-        mapping_id=mapping_id,
-        category_id=body.category_id,
-        txn_date=txn_date,
-        description=txn.description,
-        amount=txn.amount,
-        effective_amount=float(effective_amount),
-        month=txn_date.month,
-        year=txn_date.year,
-        notes=body.notes,
-        # Precedence: user pick at categorize time → raw-row hint set at
-        # create time → classifier heuristic (positive=expense,
-        # negative=refund/transfer; never income).
-        txn_type=(
-            body.txn_type
-            or txn.txn_type
-            or classify_txn_type(txn.description, Decimal(str(txn.amount)))
-        ),
+        txn_date=datetime.combine(body.txn_date, datetime.min.time()),
+        description=body.description,
+        amount=body.amount,
+        txn_type=body.txn_type,
     )
-    db.add(processed)
-    db.flush()
+    return _process(db, raw, body)
 
-    if body.tag_ids:
-        processed.tags = _resolve_tags(body.tag_ids, user_id, db)
 
-    for record in _build_share_records(processed.id, total, body.shares, user_id, db):
-        db.add(record)
-    db.flush()
-
-    _apply_sign_convention(processed)
-
-    txn.status = "processed"
+def _process(db, raw, body):
+    user_id = raw.user_id
+    cat = db.get(Category, body.category_id)
+    if not cat or cat.user_id != user_id:
+        raise HTTPException(404, "Category not found")
+    previous = review_of(raw)
+    date = body.txn_date or raw.txn_date.date()
+    description = body.description or raw.description
+    if raw.amount < 0 and not (raw.txn_type or body.txn_type):
+        raise HTTPException(
+            422, "Choose income, refund or transfer before filing this credit"
+        )
+    txn_type = body.txn_type or raw.txn_type or "expense"
+    require_category_kind(cat, txn_type)
+    shares, tag_ids, notes = body.shares, body.tag_ids, body.notes
+    if previous:
+        if previous.raw_txn_id != raw.id or db.get(ProcessedTransaction, previous.id):
+            raise HTTPException(409, "This review is no longer available")
+        if "shares" not in body.model_fields_set:
+            shares = previous.shares
+        if "tag_ids" not in body.model_fields_set:
+            tag_ids = [tag.id for tag in previous.tags]
+        if "notes" not in body.model_fields_set:
+            notes = previous.notes
+    processed = ProcessedTransaction(
+        id=previous.id if previous else uuid.uuid4(),
+        user_id=user_id,
+        raw_txn_id=raw.id,
+        mapping_id=existing_mapping(db, user_id, previous),
+        category_id=cat.id,
+        txn_date=date,
+        description=description,
+        month=date.month,
+        year=date.year,
+        txn_type=txn_type,
+        notes=notes,
+    )
+    set_amount_and_shares(
+        db,
+        processed,
+        body.amount or raw.amount,
+        shares,
+        previous=previous,
+        reopen_settled=body.reopen_settled,
+    )
+    processed.tags = _resolve_tags(tag_ids, user_id, db)
+    return_to_statement(raw)
+    raw.status = "processed"
+    db.add_all([raw, processed])
+    if body.save_mapping:
+        _save_rule(db, processed)
     db.commit()
     db.refresh(processed)
     return ProcessedTransactionOut.from_orm(processed)
@@ -632,10 +619,12 @@ def patch_share_settled(
 ):
     # Verify the processed transaction belongs to this user
     processed = db.execute(
-        select(ProcessedTransaction).where(
+        select(ProcessedTransaction)
+        .where(
             ProcessedTransaction.id == id,
             ProcessedTransaction.user_id == user_id,
         )
+        .with_for_update()
     ).scalar_one_or_none()
     if processed is None:
         raise HTTPException(status_code=404, detail="Transaction not found")
@@ -656,21 +645,16 @@ def delete_processed_transaction(
     user_id: uuid.UUID = Depends(get_current_user),
 ):
     processed = db.execute(
-        select(ProcessedTransaction).where(
+        select(ProcessedTransaction)
+        .where(
             ProcessedTransaction.id == id,
             ProcessedTransaction.user_id == user_id,
         )
+        .with_for_update()
     ).scalar_one_or_none()
     if processed is None:
         raise HTTPException(status_code=404, detail="Processed transaction not found")
-    # Delete means delete. Soft-delete the raw row too instead of bubbling it
-    # back to pending — that previously forced users to delete the same txn
-    # twice. The raw is recoverable via /raw/{id}/restore if needed.
-    raw = db.get(RawTransaction, processed.raw_txn_id)
-    if raw is not None:
-        raw.status = "deleted"
-        raw.deleted_at = datetime.now(timezone.utc)
-    db.delete(processed)
+    stage_review(db, processed, deleted=True)
     db.flush()
     _purge_expired_soft_deletes(db, user_id)
     db.commit()
@@ -679,38 +663,39 @@ def delete_processed_transaction(
 @router.post("/processed/{id}/unprocess", response_model=RawTransactionOut)
 def unprocess_transaction(
     id: uuid.UUID,
+    revert_to_statement: bool = False,
     db: Session = Depends(get_db),
     user_id: uuid.UUID = Depends(get_current_user),
 ):
-    """Send a processed transaction back to Needs review.
-
-    The counterpart to /process, and deliberately not the same as DELETE
-    /processed/{id}: delete throws the statement line away too, which left no
-    way to re-examine a row that was categorised by mistake. Here the raw row
-    returns to ``pending`` with its amount and description intact, and only
-    the processed row (with its splits and tag links) goes away. Any category
-    mapping the original /process saved is left alone — it is a rule about the
-    description, not about this one row.
-    """
+    """Keep corrections for review unless the user explicitly discards them."""
     processed = db.execute(
-        select(ProcessedTransaction).where(
+        select(ProcessedTransaction)
+        .where(
             ProcessedTransaction.id == id,
             ProcessedTransaction.user_id == user_id,
         )
+        .with_for_update()
     ).scalar_one_or_none()
     if processed is None:
         raise HTTPException(status_code=404, detail="Processed transaction not found")
 
-    raw = db.get(RawTransaction, processed.raw_txn_id)
-    if raw is None or raw.user_id != user_id:
-        raise HTTPException(
-            status_code=409, detail="Original statement line is no longer available"
+    if revert_to_statement:
+        snapshots = db.scalars(
+            select(RawTransaction.recovery_state).where(
+                RawTransaction.user_id == user_id,
+                RawTransaction.status == "deleted",
+                RawTransaction.recovery_state.is_not(None),
+            )
         )
-
-    db.delete(processed)
-    db.flush()
-    raw.status = "pending"
-    raw.deleted_at = None
+        if any(
+            ((snapshot or {}).get("merge") or {}).get("base_raw_id")
+            == str(processed.raw_txn_id)
+            for snapshot in snapshots
+        ):
+            raise HTTPException(409, "Undo the merge before reverting to the statement")
+    raw = stage_review(db, processed)
+    if revert_to_statement:
+        return_to_statement(raw)
     db.commit()
     db.refresh(raw)
     return RawTransactionOut.model_validate(raw)
@@ -734,9 +719,9 @@ def _merge_direction(kind: str, row) -> str:
     rejected instead.
     """
     if kind == "processed":
-        return "credit" if _sign_for(row.txn_type) < 0 else "debit"
+        return "credit" if sign_for(row.txn_type) < 0 else "debit"
     if row.txn_type is not None:
-        return "credit" if _sign_for(row.txn_type) < 0 else "debit"
+        return "credit" if sign_for(row.txn_type) < 0 else "debit"
     return "credit" if Decimal(str(row.amount)) < 0 else "debit"
 
 
@@ -745,10 +730,12 @@ def _resolve_merge_member(
 ) -> object:
     if member.kind == "pending":
         raw = db.execute(
-            select(RawTransaction).where(
+            select(RawTransaction)
+            .where(
                 RawTransaction.id == member.id,
                 RawTransaction.user_id == user_id,
             )
+            .with_for_update()
         ).scalar_one_or_none()
         if raw is None:
             raise HTTPException(
@@ -762,10 +749,12 @@ def _resolve_merge_member(
         return raw
 
     processed = db.execute(
-        select(ProcessedTransaction).where(
+        select(ProcessedTransaction)
+        .where(
             ProcessedTransaction.id == member.id,
             ProcessedTransaction.user_id == user_id,
         )
+        .with_for_update()
     ).scalar_one_or_none()
     if processed is None:
         raise HTTPException(
@@ -814,57 +803,96 @@ def merge_transactions(
         Decimal("0"),
     )
 
-    # Fold the sources away first: a processed source loses its processed row
-    # and its raw goes to the deleted bucket, exactly as DELETE
-    # /processed/{id} does, so Restore behaves the way users already know.
-    for member, row in zip(body.sources, source_rows):
-        if member.kind == "processed":
-            raw = db.get(RawTransaction, row.raw_txn_id)
-            if raw is not None:
-                raw.status = "deleted"
-                raw.deleted_at = datetime.now(timezone.utc)
-            db.delete(row)
-        else:
-            row.status = "deleted"
-            row.deleted_at = datetime.now(timezone.utc)
-    db.flush()
-
+    if body.base.kind == "pending" and review_of(base_row):
+        raise HTTPException(409, "Finish reviewing the base transaction before merging")
+    base_raw_id = base_row.id if body.base.kind == "pending" else base_row.raw_txn_id
+    before = Decimal(str(base_row.amount))
     if body.base.kind == "pending":
-        # Preserve the raw row's own sign convention (negative = credit).
-        sign = -1 if Decimal(str(base_row.amount)) < 0 else 1
-        base_row.amount = float(sign * total)
-        db.commit()
-        db.refresh(base_row)
-        return MergeTransactionsResponse(
-            kind="pending",
-            raw_txn_id=base_row.id,
-            processed_id=None,
-            amount=Decimal(str(base_row.amount)),
-            merged_count=len(members),
-        )
+        allocate(total, [])
+        base_row.amount = -total if before < 0 else total
+    else:
+        set_amount_and_shares(db, base_row, total, base_row.shares)
 
-    base_row.amount = float(total)
-    # Percentage splits follow the new total; fixed-amount splits do not.
-    for share in base_row.shares:
-        if share.share_type == "percentage":
-            share.share_amount = float(
-                total * Decimal(str(share.share_value)) / Decimal("100")
-            )
-    others_total = sum(
-        (abs(Decimal(str(s.share_amount))) for s in base_row.shares), Decimal("0")
-    )
-    base_row.effective_amount = float(total - others_total)
-    db.flush()
-    _apply_sign_convention(base_row)
+    merge = {
+        "base_raw_id": str(base_raw_id),
+        "base_was_pending": body.base.kind == "pending",
+        "source_ids": [
+            str(row.id if member.kind == "pending" else row.raw_txn_id)
+            for member, row in zip(body.sources, source_rows)
+        ],
+        "before": str(before),
+        "after": str(base_row.amount),
+    }
+    deleted_at = datetime.now(timezone.utc)
+    for member, row in zip(body.sources, source_rows):
+        raw = stage_review(db, row, deleted=True) if member.kind == "processed" else row
+        raw.status = "deleted"
+        raw.deleted_at = deleted_at
+        raw.recovery_state = {**(raw.recovery_state or {}), "merge": merge}
     db.commit()
-    db.refresh(base_row)
     return MergeTransactionsResponse(
-        kind="processed",
-        raw_txn_id=base_row.raw_txn_id,
-        processed_id=base_row.id,
+        kind=body.base.kind,
+        raw_txn_id=base_raw_id,
+        processed_id=base_row.id if body.base.kind == "processed" else None,
         amount=Decimal(str(base_row.amount)),
         merged_count=len(members),
     )
+
+
+def _undo_merge(db, user_id, requested, merge):
+    """Restore the whole group together, without overwriting subsequent changes."""
+    base = get_raw(db, user_id, uuid.UUID(merge["base_raw_id"]))
+    ids = {uuid.UUID(value) for value in merge["source_ids"]}
+    sources = db.scalars(
+        select(RawTransaction)
+        .where(
+            RawTransaction.user_id == user_id,
+            RawTransaction.id.in_(ids),
+        )
+        .with_for_update()
+    ).all()
+    if (
+        requested.id not in ids
+        or len(sources) != len(ids)
+        or any(
+            row.status != "deleted" or (row.recovery_state or {}).get("merge") != merge
+            for row in sources
+        )
+    ):
+        raise HTTPException(409, "The merge group is incomplete and cannot be restored")
+    before = Decimal(merge["before"])
+    after = Decimal(merge["after"])
+    allocate(before, [])
+    if abs(before) + sum(abs(Decimal(str(r.amount))) for r in sources) != abs(after):
+        raise HTTPException(409, "The original amounts no longer reconcile")
+    if base.status == "processed":
+        survivor = db.scalar(
+            select(ProcessedTransaction)
+            .where(
+                ProcessedTransaction.user_id == user_id,
+                ProcessedTransaction.raw_txn_id == base.id,
+            )
+            .with_for_update()
+        )
+    elif base.status == "pending" and not review_of(base):
+        survivor = base
+    else:
+        survivor = None
+    if survivor is None or abs(Decimal(str(survivor.amount))) != abs(after):
+        raise HTTPException(
+            409,
+            "The merged transaction changed. Restore its merged amount and status first.",
+        )
+    if base.status == "processed":
+        set_amount_and_shares(db, survivor, before, survivor.shares)
+        # Processing a pending merge retained its combined raw amount. Undo
+        # that change too, or Revert to statement could re-add the sources.
+        if merge.get("base_was_pending"):
+            base.amount = before
+    else:
+        base.amount = before
+    for source in sources:
+        restore_row(db, source)
 
 
 @router.patch("/processed/{id}", response_model=ProcessedTransactionOut)
@@ -875,100 +903,48 @@ def patch_processed_transaction(
     user_id: uuid.UUID = Depends(get_current_user),
 ):
     processed = db.execute(
-        select(ProcessedTransaction).where(
+        select(ProcessedTransaction)
+        .where(
             ProcessedTransaction.id == id,
             ProcessedTransaction.user_id == user_id,
         )
+        .with_for_update()
     ).scalar_one_or_none()
     if processed is None:
         raise HTTPException(status_code=404, detail="Processed transaction not found")
 
-    if body.category_id is not None:
-        cat = db.execute(
-            select(Category).where(
-                Category.id == body.category_id, Category.user_id == user_id
-            )
-        ).scalar_one_or_none()
-        if cat is None:
-            raise HTTPException(
-                status_code=404, detail=f"Category {body.category_id} not found"
-            )
-        processed.category_id = body.category_id
-        # Always keep the mapping in sync: if this transaction was auto-categorised,
-        # update the mapping rule to point at the new category so future uploads
-        # route to the same place the user just chose.
-        if processed.mapping_id is not None:
-            mapping = db.get(CategoryMapping, processed.mapping_id)
-            if mapping:
-                mapping.category_id = body.category_id
-                mapping.last_used = datetime.now(timezone.utc)
-
+    category = db.get(Category, body.category_id or processed.category_id)
+    if not category or category.user_id != user_id:
+        raise HTTPException(404, "Category not found")
+    txn_type = body.txn_type or processed.txn_type
+    if body.category_id is not None or body.txn_type is not None or body.save_mapping:
+        require_category_kind(category, txn_type)
+    if (
+        body.shares is not None
+        or body.amount is not None
+        or txn_type != processed.txn_type
+    ):
+        processed.txn_type = txn_type
+        set_amount_and_shares(
+            db,
+            processed,
+            body.amount if body.amount is not None else processed.amount,
+            processed.shares if body.shares is None else body.shares,
+            reopen_settled=body.reopen_settled,
+        )
+    processed.category_id = category.id
     if body.description is not None:
         processed.description = body.description
-
-    if body.notes is not None:
+    if "notes" in body.model_fields_set:
         processed.notes = body.notes
-
     if body.txn_date is not None:
         processed.txn_date = body.txn_date
         processed.month = body.txn_date.month
         processed.year = body.txn_date.year
-
-    amount_changed = body.amount is not None and Decimal(str(body.amount)) != Decimal(
-        str(processed.amount)
-    )
-    if amount_changed:
-        processed.amount = float(body.amount)
-
-    if body.shares is not None:
-        processed.shares = []
-        db.flush()
-        total = Decimal(str(processed.amount))
-        processed.effective_amount = float(
-            _compute_effective_amount(total, body.shares)
-        )
-        for record in _build_share_records(
-            processed.id, total, body.shares, user_id, db
-        ):
-            db.add(record)
-    elif amount_changed:
-        total = Decimal(str(processed.amount))
-        for share in processed.shares:
-            if share.share_type == "percentage":
-                share.share_amount = float(
-                    total * Decimal(str(share.share_value)) / Decimal("100")
-                )
-        others_total = sum(Decimal(str(s.share_amount)) for s in processed.shares)
-        processed.effective_amount = float(total - others_total)
-
     if body.tag_ids is not None:
         processed.tags = _resolve_tags(body.tag_ids, user_id, db)
-
-    if body.txn_type is not None:
-        processed.txn_type = body.txn_type
-
-    db.flush()
-    _apply_sign_convention(processed)
-
     if body.save_mapping:
-        # "Save as rule" from the edit panel. The rule is written from the row's
-        # final state, so it carries the same category, tags and split the user
-        # is looking at — the same contract POST /process honours.
-        processed.mapping_id = _upsert_category_mapping(
-            db,
-            user_id,
-            processed.description.strip(),
-            processed.category_id,
-            tag_ids=[t.id for t in processed.tags],
-            shares=[
-                PersonShareIn(
-                    person_id=sh.person_id,
-                    share_type=sh.share_type,
-                    share_value=abs(Decimal(str(sh.share_value))),
-                )
-                for sh in processed.shares
-            ],
-        )
+        _save_rule(db, processed)
 
     db.commit()
     db.refresh(processed)

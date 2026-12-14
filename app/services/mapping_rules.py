@@ -9,11 +9,11 @@ module is what stops those four drifting apart.
 
 Shares are stored as (share_type, share_value) only. share_amount is money and
 depends on the transaction's own total, so it is recomputed per transaction —
-see _build_share_records in routers/transactions.py.
+see services/splits.py.
 """
 
 import uuid
-from typing import List, Optional, Sequence
+from typing import Optional, Sequence
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -21,12 +21,13 @@ from sqlalchemy.orm import Session
 
 from app.models import CategoryMapping, CategoryMappingShare, Person, Tag
 from app.schemas import PersonShareIn
+from app.services.splits import validate_shares
 
 
 def resolve_tags(tag_ids: Sequence[uuid.UUID], user_id: uuid.UUID, db: Session):
     """Load the user's own tags, 404ing on anything they don't own."""
-    tags: List[Tag] = []
-    for tid in tag_ids:
+    tags: list[Tag] = []
+    for tid in dict.fromkeys(tag_ids):
         tag = db.execute(
             select(Tag).where(Tag.id == tid, Tag.user_id == user_id)
         ).scalar_one_or_none()
@@ -58,6 +59,7 @@ def validate_mapping_context(
     if tag_ids is not None:
         resolve_tags(tag_ids, user_id, db)
     if shares is not None:
+        validate_shares(shares)
         for s in shares:
             _assert_person(s.person_id, user_id, db)
 
@@ -80,6 +82,7 @@ def set_mapping_context(
         mapping.tags = resolve_tags(tag_ids, user_id, db)
 
     if shares is not None:
+        validate_shares(shares)
         for s in shares:
             _assert_person(s.person_id, user_id, db)
         # delete-orphan on the relationship removes the rows the rule no
@@ -89,19 +92,7 @@ def set_mapping_context(
                 mapping_id=mapping.id,
                 person_id=s.person_id,
                 share_type=s.share_type,
-                share_value=float(s.share_value),
+                share_value=s.share_value,
             )
             for s in shares
         ]
-
-
-def mapping_share_inputs(mapping: CategoryMapping) -> List[PersonShareIn]:
-    """The mapping's split, in the shape the per-transaction builders take."""
-    return [
-        PersonShareIn(
-            person_id=s.person_id,
-            share_type=s.share_type,
-            share_value=s.share_value,
-        )
-        for s in mapping.shares
-    ]

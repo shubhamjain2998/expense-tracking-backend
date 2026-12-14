@@ -55,7 +55,10 @@ def create_budget(
             user_id=user_id,
             year=payload.year,
             category_id=e.category_id,
-            allocated_amount=e.allocated_amount,
+            allocated_amount=(
+                e.annual_total() if e.monthly_amounts else e.allocated_amount
+            ),
+            monthly_amounts=e.monthly_amounts,
         )
         for e in payload.entries
     ]
@@ -128,8 +131,16 @@ def update_budget(
             )
         row.category_id = payload.category_id
 
-    if payload.allocated_amount is not None:
-        row.allocated_amount = payload.allocated_amount
+    if payload.monthly_amounts is not None:
+        row.monthly_amounts = payload.monthly_amounts
+        row.allocated_amount = payload.annual_total()
+    elif (
+        payload.allocated_amount is not None
+        or "monthly_amounts" in payload.model_fields_set
+    ):
+        row.monthly_amounts = None
+        if payload.allocated_amount is not None:
+            row.allocated_amount = payload.allocated_amount
 
     db.commit()
     db.refresh(row)

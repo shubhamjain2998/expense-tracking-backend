@@ -1,6 +1,7 @@
-"""JSON export / import of a user's full data set (see services/backup.py)."""
+"""JSON recovery archives and spreadsheet merges."""
 
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
@@ -18,27 +19,20 @@ def export_backup(
     db: Session = Depends(get_db),
     user_id: uuid.UUID = Depends(get_current_user),
 ) -> BackupExport:
-    """Return a single JSON document containing every piece of user-owned data.
-
-    The shape of the document is the same one accepted by ``POST /backup/import``,
-    so an export can be round-tripped back into the system.
-    """
+    """Export the workspace without credentials, device settings or file contents."""
     return export_user_data(user_id, db)
 
 
 @router.post("/import", response_model=BackupImportResponse, status_code=201)
 def import_backup(
     payload: BackupImport,
+    mode: Literal["restore", "merge"] = "merge",
+    dry_run: bool = False,
     db: Session = Depends(get_db),
     user_id: uuid.UUID = Depends(get_current_user),
 ) -> BackupImportResponse:
-    """Populate the database from a backup JSON document.
+    """Preview or apply an archive. Restore rejects conflicts atomically.
 
-    Behaviour:
-    - Categories / tags / persons are upserted by name (case-insensitive).
-    - Budget plans are keyed by (year, category) — existing rows are updated.
-    - Transactions are skipped when (date, description, amount) already exists.
-    - If ``category_mappings`` is omitted, mappings are auto-generated from each
-      unique (description, category) pair in the imported transactions.
+    Merge keeps existing transaction history and applies supplied plans and rules.
     """
-    return import_user_data(payload, user_id, db)
+    return import_user_data(payload, user_id, db, mode=mode, dry_run=dry_run)

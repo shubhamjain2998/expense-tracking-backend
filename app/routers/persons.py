@@ -9,8 +9,9 @@ from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
 from app.database import get_db
-from app.models import Person, TransactionPersonShare
+from app.models import Person
 from app.schemas import PersonCreate, PersonOut
+from app.services.ledger import protect_review_references
 
 router = APIRouter(prefix="/persons", tags=["persons"])
 
@@ -56,13 +57,11 @@ def delete_person(
     if person is None:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    linked = db.execute(
-        select(TransactionPersonShare).where(TransactionPersonShare.person_id == id)
-    ).first()
-    if linked:
+    protect_review_references(db, user_id, "person", id)
+    if person.shares or person.mapping_shares:
         raise HTTPException(
             status_code=409,
-            detail="Cannot delete person: linked to one or more processed transactions",
+            detail="This person has shares on processed transactions or rules",
         )
 
     db.delete(person)

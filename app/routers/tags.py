@@ -11,6 +11,7 @@ from app.auth import get_current_user
 from app.database import get_db
 from app.models import Tag, transaction_tags
 from app.schemas import TagCreate, TagOut
+from app.services.ledger import protect_review_references
 
 router = APIRouter(prefix="/tags", tags=["tags"])
 
@@ -57,6 +58,7 @@ def delete_tag(
     ).scalar_one_or_none()
     if tag is None:
         raise HTTPException(status_code=404, detail="Tag not found")
+    protect_review_references(db, user_id, "tag", id)
     # Detach from transactions first (junction rows), then delete the tag
     db.execute(transaction_tags.delete().where(transaction_tags.c.tag_id == id))
     db.delete(tag)

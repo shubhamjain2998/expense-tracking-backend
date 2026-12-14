@@ -34,7 +34,7 @@ from app.models import (  # noqa: E402
     RawTransaction,
 )
 
-USER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
+USER_ID = uuid.UUID("00000000-0000-0000-0000-00000000000a")
 
 
 @pytest.fixture
@@ -305,3 +305,50 @@ def test_ytd_budgeted_category_with_no_activity(client_and_db):
     assert rows[0]["category"] == "food"
     assert Decimal(rows[0]["actual_ytd"]) == Decimal("0")
     assert Decimal(rows[0]["allocated_ytd"]) == Decimal("12000")
+
+
+def test_category_window_and_month_totals_keep_net_refunds(client_and_db):
+    client, db = client_and_db
+    cat = _seed_category(db, "travel")
+    for day, kind, amount in [
+        (1, "expense", 100),
+        (2, "income", -50),
+        (3, "refund", -120),
+        (4, "transfer", -200),
+    ]:
+        _seed_txn(
+            db,
+            category_id=cat.id,
+            raw_id=uuid.uuid4(),
+            amount=Decimal(amount),
+            effective=Decimal(amount),
+            txn_type=kind,
+            txn_date=date(2026, 4, day),
+        )
+    db.commit()
+    data = client.get(
+        "/dashboard/category-window?category=travel&year=2026&month=4"
+    ).json()
+    assert len(data["transactions"]) == 4
+    assert float(data["months"][0]["spend"]) == -20
+    assert float(data["months"][0]["income"]) == 50
+    assert (
+        client.get(
+            "/dashboard/category-window?category=travel&year=2026&month=5"
+        ).json()["transactions"]
+        == []
+    )
+    row = client.get("/dashboard/ytd?year=2026").json()[0]
+    assert float(row["income_ytd"]) == 50 and float(row["expense_ytd"]) == -20
+    assert (
+        client.get("/dashboard/monthly-trend?year=2026").json()[0]["latest_txn_date"]
+        == "2026-04-04"
+    )
+    assert (
+        float(
+            client.get(
+                "/dashboard/multi-month-summary?end_year=2026&end_month=4&months=1"
+            ).json()[0]["expense_total"]
+        )
+        == -20
+    )

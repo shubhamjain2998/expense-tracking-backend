@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, outerjoin, select
 from sqlalchemy import update as sa_update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.auth import get_current_user
 from app.database import get_db
@@ -17,8 +17,14 @@ from app.models import (
     CategoryMapping,
     ProcessedTransaction,
     RawTransaction,
+    TransactionPersonShare,
 )
 from app.schemas import CategoryCreate, CategoryOut, CategoryPatch
+from app.services.ledger import (
+    detach_review_rules,
+    protect_review_references,
+    stage_review,
+)
 
 router = APIRouter(prefix="/categories", tags=["categories"])
 
@@ -102,7 +108,24 @@ def patch_category(
                 status_code=409, detail=f"Category '{name}' already exists"
             )
         category.name = name
-    if body.is_income is not None:
+    if body.is_income is not None and body.is_income != category.is_income:
+        protect_review_references(db, user_id, "category", id)
+        for model in (ProcessedTransaction, CategoryMapping):
+            incompatible = db.scalar(
+                select(model.id)
+                .where(
+                    model.user_id == user_id,
+                    model.category_id == id,
+                    model.txn_type.is_not(None),
+                    (model.txn_type == "income") != body.is_income,
+                )
+                .limit(1)
+            )
+            if incompatible:
+                raise HTTPException(
+                    409,
+                    "Move incompatible transactions and rules before changing the category kind",
+                )
         category.is_income = body.is_income
     db.commit()
     db.refresh(category)
@@ -130,6 +153,8 @@ def delete_category(
     ).scalar_one_or_none()
     if category is None:
         raise HTTPException(status_code=404, detail="Category not found")
+
+    protect_review_references(db, user_id, "category", id)
 
     if action == "block":
         in_use = (
@@ -165,38 +190,35 @@ def delete_category(
             )
 
     elif action == "pending":
-        # Collect raw_txn_ids before deleting processed transactions
-        raw_txn_ids = (
-            db.execute(
-                select(ProcessedTransaction.raw_txn_id).where(
-                    ProcessedTransaction.category_id == id,
-                    ProcessedTransaction.user_id == user_id,
-                )
+        # Preserve edits and paid shares. Only the deleted category is cleared.
+        rows = db.scalars(
+            select(ProcessedTransaction)
+            .where(
+                ProcessedTransaction.category_id == id,
+                ProcessedTransaction.user_id == user_id,
             )
-            .scalars()
-            .all()
-        )
-
-        if raw_txn_ids:
-            # Delete processed transactions; DB-level CASCADE removes shares + tag links
-            db.execute(
-                sa_delete(ProcessedTransaction)
-                .where(
-                    ProcessedTransaction.category_id == id,
-                    ProcessedTransaction.user_id == user_id,
-                )
-                .execution_options(synchronize_session=False)
+            .options(
+                selectinload(ProcessedTransaction.tags),
+                selectinload(ProcessedTransaction.shares).selectinload(
+                    TransactionPersonShare.person
+                ),
             )
-            # Reset raw transactions to pending so they re-appear in the queue
-            db.execute(
-                sa_update(RawTransaction)
+            .with_for_update()
+        ).all()
+        raws = {
+            raw.id: raw
+            for raw in db.scalars(
+                select(RawTransaction)
                 .where(
-                    RawTransaction.id.in_(raw_txn_ids),
                     RawTransaction.user_id == user_id,
+                    RawTransaction.id.in_([row.raw_txn_id for row in rows]),
                 )
-                .values(status="pending")
-                .execution_options(synchronize_session=False)
+                .with_for_update()
             )
+        }
+        for row in rows:
+            stage_review(db, row, remove_category=True, raw=raws.get(row.raw_txn_id))
+        db.flush()
 
         # Nullify mapping_id refs before deleting mappings (FK has no ondelete=SET NULL)
         mapping_ids = (
@@ -210,6 +232,7 @@ def delete_category(
             .all()
         )
         if mapping_ids:
+            detach_review_rules(db, user_id, mapping_ids)
             db.execute(
                 sa_update(ProcessedTransaction)
                 .where(ProcessedTransaction.mapping_id.in_(mapping_ids))
@@ -242,6 +265,9 @@ def delete_category(
         ).scalar_one_or_none()
         if target is None:
             raise HTTPException(status_code=404, detail="Target category not found")
+
+        if target.is_income != category.is_income:
+            raise HTTPException(422, "Choose a target category of the same kind")
 
         # Reassign all processed transactions
         db.execute(

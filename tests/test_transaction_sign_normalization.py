@@ -65,8 +65,8 @@ def client_and_db():
     engine.dispose()
 
 
-def _seed_category(db, name: str) -> Category:
-    cat = Category(id=uuid.uuid4(), user_id=USER_ID, name=name)
+def _seed_category(db, name: str, *, income=False) -> Category:
+    cat = Category(id=uuid.uuid4(), user_id=USER_ID, name=name, is_income=income)
     db.add(cat)
     db.flush()
     return cat
@@ -89,7 +89,7 @@ def _seed_raw(db, *, amount: Decimal, txn_type: Optional[str] = None) -> RawTran
 
 def test_process_income_normalizes_positive_amount_to_negative(client_and_db):
     client, db = client_and_db
-    cat = _seed_category(db, "income")
+    cat = _seed_category(db, "income", income=True)
     raw = _seed_raw(db, amount=Decimal("100000"), txn_type="income")
     db.commit()
 
@@ -159,7 +159,7 @@ def test_process_income_with_shares_normalizes_shares_too(client_and_db):
     sign of the parent. Otherwise the share-ledger view would mis-classify
     money owed back to the user."""
     client, db = client_and_db
-    cat = _seed_category(db, "salary")
+    cat = _seed_category(db, "salary", income=True)
     raw = _seed_raw(db, amount=Decimal("100000"), txn_type="income")
     person = Person(id=uuid.uuid4(), user_id=USER_ID, name="Spouse")
     db.add(person)
@@ -195,6 +195,7 @@ def test_patch_flipping_expense_to_income_resigns_amount(client_and_db):
     the stored sign so YTD math stays correct."""
     client, db = client_and_db
     cat = _seed_category(db, "misc")
+    salary = _seed_category(db, "salary", income=True)
     raw = _seed_raw(db, amount=Decimal("750"), txn_type="expense")
     db.commit()
 
@@ -214,7 +215,7 @@ def test_patch_flipping_expense_to_income_resigns_amount(client_and_db):
 
     patch = client.patch(
         f"/transactions/processed/{txn_id}",
-        json={"txn_type": "income"},
+        json={"txn_type": "income", "category_id": str(salary.id)},
     )
     assert patch.status_code == 200, patch.text
     body = patch.json()
@@ -227,7 +228,7 @@ def test_patch_amount_on_income_keeps_negative_sign(client_and_db):
     """Editing the amount on an income row should preserve the negative sign
     regardless of whether the user types the new amount as positive."""
     client, db = client_and_db
-    cat = _seed_category(db, "salary")
+    cat = _seed_category(db, "salary", income=True)
     raw = _seed_raw(db, amount=Decimal("100000"), txn_type="income")
     db.commit()
 
@@ -258,7 +259,7 @@ def test_auto_categorise_income_mapping_stores_negative(client_and_db):
     """A pending raw with txn_type='income' that matches an existing mapping
     must come out the other side with negative effective_amount."""
     client, db = client_and_db
-    cat = _seed_category(db, "dividend")
+    cat = _seed_category(db, "dividend", income=True)
     # Seed a mapping that will match on description.
     mapping = CategoryMapping(
         id=uuid.uuid4(),

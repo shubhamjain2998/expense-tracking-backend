@@ -124,6 +124,37 @@ def test_reorder_still_collides_via_canonical_hash(client_and_db):
     assert second.status_code == 409
 
 
+def test_overlap_skips_matching_history_and_keeps_one_new_occurrence(client_and_db):
+    client, session = client_and_db
+    assert (
+        client.post("/uploads/json-import", json={"rows": SAMPLE_ROWS}).status_code
+        == 201
+    )
+    new = {**SAMPLE_ROWS[0], "description": "Test Merchant"}
+    response = client.post(
+        "/uploads/json-import", json={"rows": [SAMPLE_ROWS[0], new, new]}
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["inserted"] == 1
+    assert response.json()["skipped"] == 2
+    assert session.query(RawTransaction).count() == 4
+
+
+def test_explicit_repeat_is_saved_once_per_request(client_and_db):
+    client, session = client_and_db
+    row = SAMPLE_ROWS[0]
+    data = {
+        "rows": [row, row],
+        "allow_duplicate_indices": [1],
+        "request_id": str(uuid.uuid4()),
+    }
+    response = client.post("/uploads/json-import", json=data)
+    assert response.status_code == 201, response.text
+    assert response.json()["inserted"] == 2
+    assert client.post("/uploads/json-import", json=data).status_code == 409
+    assert session.query(RawTransaction).count() == 2
+
+
 def test_empty_rows_rejected(client_and_db):
     client, _ = client_and_db
     resp = client.post("/uploads/json-import", json={"rows": []})

@@ -1,8 +1,7 @@
 """Learned description-pattern → category rules used by auto-categorise.
 
-A rule carries three things, not one: the category, the tags, and the split.
-Auto-categorise applies all three, so editing a rule here changes what every
-future matching transaction looks like. See services/mapping_rules.py.
+Auto-categorisation applies a rule’s transaction type, category, tags and split
+to future matches. See services/mapping_rules.py.
 """
 
 import uuid
@@ -15,8 +14,9 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.auth import get_current_user
 from app.database import get_db
-from app.models import Category, CategoryMapping
+from app.models import Category, CategoryMapping, CategoryMappingShare
 from app.schemas import CategoryMappingCreate, CategoryMappingOut, CategoryMappingPatch
+from app.services.ledger import detach_review_rules, require_category_kind
 from app.services.mapping_rules import set_mapping_context, validate_mapping_context
 
 router = APIRouter(prefix="/category-mappings", tags=["category-mappings"])
@@ -33,7 +33,9 @@ def list_mappings(
             .where(CategoryMapping.user_id == user_id)
             .options(
                 selectinload(CategoryMapping.tags),
-                selectinload(CategoryMapping.shares),
+                selectinload(CategoryMapping.shares).selectinload(
+                    CategoryMappingShare.person
+                ),
                 selectinload(CategoryMapping.category),
             )
         )
@@ -68,6 +70,7 @@ def create_mapping(
             status_code=404, detail=f"Category {body.category_id} not found"
         )
 
+    require_category_kind(cat, body.txn_type)
     # Validate the rule's tags and split before writing anything, so a 404
     # never leaves a category-only mapping behind.
     validate_mapping_context(db, user_id, tag_ids=body.tag_ids, shares=body.shares)
@@ -81,6 +84,10 @@ def create_mapping(
     ).scalar_one_or_none()
 
     if existing:
+        if "txn_type" in body.model_fields_set:
+            existing.txn_type = body.txn_type
+        else:
+            require_category_kind(cat, existing.txn_type)
         existing.category_id = body.category_id
         existing.last_used = datetime.now(timezone.utc)
         set_mapping_context(
@@ -93,6 +100,7 @@ def create_mapping(
     mapping = CategoryMapping(
         user_id=user_id,
         description_pattern=pattern,
+        txn_type=body.txn_type,
         category_id=body.category_id,
         match_count=0,
         last_used=datetime.now(timezone.utc),
@@ -137,7 +145,15 @@ def update_mapping(
             raise HTTPException(
                 status_code=404, detail=f"Category {body.category_id} not found"
             )
-        mapping.category_id = body.category_id
+    else:
+        cat = mapping.category
+    txn_type = (
+        body.txn_type if "txn_type" in body.model_fields_set else mapping.txn_type
+    )
+    require_category_kind(cat, txn_type)
+    validate_mapping_context(db, user_id, tag_ids=body.tag_ids, shares=body.shares)
+    mapping.category_id = cat.id
+    mapping.txn_type = txn_type
 
     if body.description_pattern is not None:
         mapping.description_pattern = body.description_pattern.strip()
@@ -162,5 +178,6 @@ def delete_mapping(
     ).scalar_one_or_none()
     if mapping is None:
         raise HTTPException(status_code=404, detail="Category mapping not found")
+    detach_review_rules(db, user_id, [mapping.id])
     db.delete(mapping)
     db.commit()
