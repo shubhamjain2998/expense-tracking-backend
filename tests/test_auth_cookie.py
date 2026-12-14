@@ -164,3 +164,76 @@ def test_logout_clears_cookie(client):
     # delete_cookie sets Max-Age=0 / expired date; the TestClient jar should drop it.
     assert client.cookies.get(AUTH_COOKIE_NAME) in (None, "")
     assert client.get("/auth/me").status_code == 401
+
+
+def test_recovery_is_private_single_use_and_revokes_sessions(client, monkeypatch):
+    from app.routers import auth
+    from datetime import datetime, timezone, timedelta
+
+    sent = []
+    monkeypatch.setattr(auth.settings, "smtp_host", "test.invalid")
+    monkeypatch.setattr(auth.settings, "smtp_from", "noreply@example.com")
+    monkeypatch.setattr(
+        auth, "deliver_reset_link", lambda address, token: sent.append((address, token))
+    )
+    email = "restore@example.com"
+    client.post("/auth/register", json={"email": email, "password": "first password"})
+    unknown = client.post(
+        "/auth/forgot-password", json={"email": "unknown@example.com"}
+    )
+    known = client.post("/auth/forgot-password", json={"email": email})
+    assert unknown.status_code == known.status_code == 202
+    assert unknown.json() == known.json()
+    client.post("/auth/forgot-password", json={"email": email})
+    assert len(sent) == 1 and sent[0][0] == email
+    payload = {"token": sent[0][1], "new_password": "replaced password"}
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=timezone.utc):
+            return datetime.now(tz) + timedelta(minutes=16)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(auth, "datetime", Later)
+        assert client.post("/auth/reset-password", json=payload).status_code == 400
+    assert client.post("/auth/reset-password", json=payload).status_code == 204
+    assert client.post("/auth/reset-password", json=payload).status_code == 400
+    assert client.get("/auth/me").status_code == 401
+    assert (
+        client.post(
+            "/auth/login", json={"email": email, "password": payload["new_password"]}
+        ).status_code
+        == 200
+    )
+    assert client.get("/auth/me").status_code == 200
+
+
+def test_recovery_email_uses_configured_origin_and_implicit_tls(monkeypatch):
+    from unittest.mock import MagicMock
+    from app.services import recovery
+
+    relay = MagicMock()
+    monkeypatch.setattr(recovery.smtplib, "SMTP_SSL", relay)
+    monkeypatch.setattr(recovery.settings, "frontend_origin", "http://localhost:5173/")
+    monkeypatch.setattr(recovery.settings, "smtp_host", "test.invalid")
+    monkeypatch.setattr(recovery.settings, "smtp_port", 465)
+    monkeypatch.setattr(recovery.settings, "smtp_from", "sender@example.com")
+    monkeypatch.setattr(recovery.settings, "smtp_user", "mailuser")
+    monkeypatch.setattr(recovery.settings, "smtp_password", "example")
+    recovery.deliver_reset_link("user@example.com", "opaque-secret")
+    assert relay.call_args.args == ("test.invalid", 465)
+    smtp = relay.return_value.__enter__.return_value
+    smtp.login.assert_called_once_with("mailuser", "example")
+    message = smtp.send_message.call_args.args[0]
+    assert message["To"] == "user@example.com"
+    assert message["From"] == "sender@example.com"
+    assert "http://localhost:5173/recover#opaque-secret" in message.get_content()
+
+
+def test_recovery_without_mail_configuration(client, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "smtp_host", "")
+    response = client.post("/auth/forgot-password", json={"email": "user@example.com"})
+    assert response.status_code == 503
+    assert "unavailable" in response.json()["detail"]

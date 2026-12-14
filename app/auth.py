@@ -19,7 +19,11 @@ import jwt
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from sqlalchemy.orm import Session
+
 from app.config import settings
+from app.database import get_db
+from app.models import User
 
 AUTH_COOKIE_NAME = "token"
 
@@ -29,6 +33,7 @@ _bearer = HTTPBearer(auto_error=False)
 
 def get_current_user(
     request: Request,
+    db: Session = Depends(get_db),
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
 ) -> uuid.UUID:
     """Verify JWT (from cookie or Bearer header) and return the caller's user UUID."""
@@ -69,9 +74,13 @@ def get_current_user(
             detail="Token missing subject claim",
         )
     try:
-        return uuid.UUID(sub)
-    except ValueError:
+        user_id = uuid.UUID(sub)
+    except (ValueError, TypeError, AttributeError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid user ID in token",
         )
+    user = db.get(User, user_id)
+    if not user or user.session_version != payload.get("session_version", 0):
+        raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
+    return user_id

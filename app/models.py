@@ -60,6 +60,13 @@ class User(TimestampMixin, Base):
     email: Mapped[str] = mapped_column(String, nullable=False, unique=True)
     # Nullable: OAuth-only users (signed up via Google) have no local password.
     password_hash: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    session_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    reset_digest: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    reset_requested_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # Google `sub` claim — stable per-user identifier from Google Identity
     # Services. Populated on Google sign-in; null for password-only users.
     google_sub: Mapped[Optional[str]] = mapped_column(
@@ -199,6 +206,10 @@ class BudgetPlan(TimestampMixin, Base):
     category_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("categories.id"), nullable=False
     )
+    # When present, the 12 entries follow the period order used by the plan.
+    monthly_amounts: Mapped[Optional[List[float]]] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     allocated_amount: Mapped[float] = mapped_column(Numeric(12, 2), nullable=False)
 
     category: Mapped["Category"] = relationship(back_populates="budget_plans")
@@ -224,6 +235,9 @@ class RawTransaction(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(
         String, default="pending"
     )  # pending | deleted | processed
+    recovery_state: Mapped[Optional[dict]] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     deleted_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -283,6 +297,7 @@ class CategoryMapping(TimestampMixin, Base):
     category_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("categories.id"), nullable=False
     )
+    txn_type: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     match_count: Mapped[int] = mapped_column(Integer, default=0)
     last_used: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 

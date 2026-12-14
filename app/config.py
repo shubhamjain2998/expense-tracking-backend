@@ -18,6 +18,13 @@ class Settings(BaseSettings):
     # Empty string disables the endpoint (and the button on the frontend).
     google_client_id: str = ""
 
+    # Optional recovery email. No relay configured means no outgoing mail.
+    smtp_host: str = ""
+    smtp_port: int = 465
+    smtp_from: str = ""
+    smtp_user: str = ""
+    smtp_password: str = ""
+
     model_config = {"env_file": ".env"}
 
 

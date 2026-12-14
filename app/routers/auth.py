@@ -4,21 +4,24 @@ JWTs (HS256) signed with ``SUPABASE_JWT_SECRET`` are set as ``httpOnly`` cookies
 and also returned in the response body for legacy clients.
 """
 
+import hashlib
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
 import bcrypt
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import BackgroundTasks, APIRouter, Depends, HTTPException, Response, status
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update, or_
 from sqlalchemy.orm import Session
 
 from app.auth import AUTH_COOKIE_NAME, get_current_user
 from app.config import settings
+from app.services.recovery import deliver_reset_link
 from app.database import get_db
 from app.models import ProcessedTransaction, User
 
@@ -72,9 +75,10 @@ class PreferencesUpdate(BaseModel):
     period_mode: PeriodMode
 
 
-def _make_token(user_id: str) -> str:
+def _make_token(user_id: str, session_version: int = 0) -> str:
     payload = {
         "sub": user_id,
+        "session_version": session_version,
         "aud": "authenticated",
         "exp": datetime.now(timezone.utc) + timedelta(days=_TOKEN_TTL_DAYS),
     }
@@ -109,7 +113,7 @@ def register(body: RegisterRequest, response: Response, db: Session = Depends(ge
     db.commit()
     db.refresh(user)
 
-    token = _make_token(str(user.id))
+    token = _make_token(str(user.id), user.session_version)
     _set_auth_cookie(response, token)
     return TokenResponse(access_token=token)
 
@@ -119,13 +123,17 @@ def login(body: LoginRequest, response: Response, db: Session = Depends(get_db))
     user = db.execute(
         select(User).where(User.email == body.email.lower())
     ).scalar_one_or_none()
-    if user is None or not _verify_password(body.password, user.password_hash):
+    if (
+        user is None
+        or not user.password_hash
+        or not _verify_password(body.password, user.password_hash)
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
 
-    token = _make_token(str(user.id))
+    token = _make_token(str(user.id), user.session_version)
     _set_auth_cookie(response, token)
     return TokenResponse(access_token=token)
 
@@ -188,7 +196,7 @@ def google_login(
         db.commit()
         db.refresh(user)
 
-    token = _make_token(str(user.id))
+    token = _make_token(str(user.id), user.session_version)
     _set_auth_cookie(response, token)
     return TokenResponse(access_token=token)
 
@@ -282,6 +290,7 @@ def change_password(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Current password is incorrect",
         )
+    user.reset_digest = None
     user.password_hash = _hash_password(body.new_password)
     db.commit()
     return None
@@ -306,3 +315,80 @@ def me_stats(
         transaction_count=int(count or 0),
         total_spend=float(spend or 0),
     )
+
+
+class RecoveryRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+@router.post("/forgot-password", status_code=202)
+def request_recovery(
+    body: RecoveryRequest, background: BackgroundTasks, db: Session = Depends(get_db)
+):
+    if not settings.smtp_host or not settings.smtp_from:
+        raise HTTPException(
+            status_code=503,
+            detail="Password email is unavailable. Use your linked Google account or contact the Kosh administrator.",
+        )
+    now = datetime.now(timezone.utc)
+    secret = secrets.token_urlsafe(32)
+    # Same response for unknown accounts, OAuth-only users and recent requests.
+    # The conditional update serializes simultaneous requests for one account.
+    address = db.execute(
+        update(User)
+        .where(
+            User.email == body.email.lower(),
+            User.password_hash.is_not(None),
+            or_(
+                User.reset_requested_at.is_(None),
+                User.reset_requested_at < now - timedelta(minutes=2),
+            ),
+        )
+        .values(
+            reset_digest=hashlib.sha256(secret.encode()).hexdigest(),
+            reset_requested_at=now,
+        )
+        .returning(User.email)
+    ).scalar_one_or_none()
+    db.commit()
+    if address:
+        background.add_task(deliver_reset_link, address, secret)
+    return {
+        "message": "If you have a password account, check your email for a reset link."
+    }
+
+
+@router.post("/reset-password", status_code=204)
+def reset_password(body: ResetPasswordRequest, db: Session = Depends(get_db)):
+    if len(body.new_password.encode()) > 72:
+        raise HTTPException(
+            status_code=422, detail="Password exceeds the 72-byte limit."
+        )
+    valid = (
+        User.reset_digest == hashlib.sha256(body.token.encode()).hexdigest(),
+        User.reset_requested_at >= datetime.now(timezone.utc) - timedelta(minutes=15),
+    )
+    invalid = HTTPException(
+        status_code=400, detail="This link has expired or was used. Request a new link."
+    )
+    if not db.scalar(select(User.id).where(*valid)):
+        raise invalid
+    result = db.execute(
+        update(User)
+        .where(*valid)
+        .values(
+            reset_digest=None,
+            reset_requested_at=None,
+            password_hash=_hash_password(body.new_password),
+            session_version=User.session_version + 1,
+        )
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise invalid
+    db.commit()
